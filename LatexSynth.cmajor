@@ -1,0 +1,558 @@
+processor LatexSynth [[ main ]]
+{
+    output stream float<2> out;
+
+    input event std::midi::Message midiIn;
+
+    // Play & Tactile Modes
+    input event float play_mode          [[ name: "Play Mode",          min: 0.0,  max: 1.0,  init: 0.0,   step: 1.0   ]];
+    input event float tactile_still_mode [[ name: "Tactile Still Mode", min: 0.0,  max: 1.0,  init: 1.0,   step: 1.0   ]];
+    input event float touch_active       [[ name: "Touch Active",       min: 0.0,  max: 1.0,  init: 0.0,   step: 1.0   ]];
+
+    // Pull Movement Volume Attack & Short Re-Move Envelope
+    input event float pull_attack_on     [[ name: "Pull Attack On",     min: 0.0,  max: 1.0,  init: 1.0,   step: 1.0   ]];
+    input event float pull_attack_ratio  [[ name: "Pull Attack Ratio",  min: 0.05, max: 2.0,  init: 0.45,  step: 0.01  ]];
+    input event float short_reattack_on  [[ name: "Short Re-Attack On", min: 0.0,  max: 1.0,  init: 1.0,   step: 1.0   ]];
+    input event float short_reattack_rel [[ name: "Short Rel Duration", min: 0.05, max: 0.75, init: 0.25,  step: 0.01  ]];
+
+    // Macroscopic Physical Parameters
+    input event float thickness_mm       [[ name: "Thickness (mm)",     min: 0.08, max: 3.0,  init: 0.32,  step: 0.01  ]];
+    input event float edge_dist_1_m      [[ name: "Edge Dist 1 (m)",    min: 0.02, max: 0.60, init: 0.11,  step: 0.002 ]];
+    input event float edge_dist_2_m      [[ name: "Edge Dist 2 (m)",    min: 0.02, max: 0.60, init: 0.175, step: 0.002 ]];
+    input event float sliding_velocity   [[ name: "Sliding Velocity",   min: 0.0,  max: 1.5,  init: 0.0,   step: 0.001 ]];
+    input event float normal_force       [[ name: "Normal Force (N)",   min: 0.2,  max: 10.0, init: 2.8,   step: 0.01  ]];
+    input event float stretch_strain     [[ name: "Stretch Strain",     min: 0.0,  max: 4.0,  init: 0.45,  step: 0.01  ]];
+
+    // Envelope 1: Volume ADSR
+    input event float vol_attack         [[ name: "Vol Attack (s)",     min: 0.001, max: 4.0, init: 0.015, step: 0.001 ]];
+    input event float vol_decay          [[ name: "Vol Decay (s)",      min: 0.005, max: 4.0, init: 0.25,  step: 0.005 ]];
+    input event float vol_sustain        [[ name: "Vol Sustain",        min: 0.0,   max: 1.0, init: 0.85,  step: 0.01  ]];
+    input event float vol_release        [[ name: "Vol Release (s)",    min: 0.005, max: 5.0, init: 0.18,  step: 0.005 ]];
+
+    // Envelope 2: Assignable Modulation ADSR
+    input event float mod_attack         [[ name: "Mod Attack (s)",     min: 0.001, max: 4.0, init: 0.08,  step: 0.001 ]];
+    input event float mod_decay          [[ name: "Mod Decay (s)",      min: 0.005, max: 4.0, init: 0.40,  step: 0.005 ]];
+    input event float mod_sustain        [[ name: "Mod Sustain",        min: 0.0,   max: 1.0, init: 0.30,  step: 0.01  ]];
+    input event float mod_release        [[ name: "Mod Release (s)",    min: 0.005, max: 5.0, init: 0.25,  step: 0.005 ]];
+    input event float mod_dest           [[ name: "Mod Destination",    min: 0.0,   max: 6.0, init: 0.0,   step: 1.0   ]];
+    input event float mod_depth          [[ name: "Mod Depth",          min: -1.0,  max: 1.0, init: 0.0,   step: 0.01  ]];
+
+    // Real-Time Oscilloscope & Telemetry Outputs to UI
+    output event float[256] scopeStage1;
+    output event float[256] scopeStage2;
+    output event float[256] scopeStage3;
+    output event float[256] scopeStage4;
+    output event float[9]   telemetry;
+
+    int     playMode         = 0;
+    int     tactileStillMode = 1;
+    bool    touchActive      = false;
+
+    bool    pullAttackOn     = true;
+    float64 pullAttackRatio  = 0.45;
+    bool    shortReattackOn  = true;
+    float64 shortReattackRel = 0.25;
+
+    float64 targetThick      = 0.32;
+    float64 targetD1         = 0.11;
+    float64 targetD2         = 0.175;
+    float64 targetVel        = 0.0;
+    float64 targetForce      = 2.8;
+    float64 targetStrain     = 0.45;
+
+    float64 volA = 0.015, volD = 0.25, volS = 0.85, volR = 0.18;
+    float64 modA = 0.08,  modD = 0.40, modS = 0.30, modR = 0.25;
+    int     modDest  = 0;
+    float64 modDepth = 0.0;
+
+    int[16] noteStack;
+    int activeNotes = 0;
+    int currentNote = 60;
+    float64 noteBaseFreq = 261.625565;
+    float64 noteVelocityGain = 1.0;
+    float64 midiMod = 0.0;
+    bool    retriggerEnvs = false;
+
+    event play_mode          (float v) { playMode         = int (rint (v)); }
+    event tactile_still_mode (float v) { tactileStillMode = int (rint (v)); }
+    event touch_active       (float v) { touchActive      = v > 0.5f; }
+
+    event pull_attack_on     (float v) { pullAttackOn     = v > 0.5f; }
+    event pull_attack_ratio  (float v) { pullAttackRatio  = float64 (v); }
+    event short_reattack_on  (float v) { shortReattackOn  = v > 0.5f; }
+    event short_reattack_rel (float v) { shortReattackRel = float64 (v); }
+
+    event thickness_mm       (float v) { targetThick      = float64 (v); }
+    event edge_dist_1_m      (float v) { targetD1         = float64 (v); }
+    event edge_dist_2_m      (float v) { targetD2         = float64 (v); }
+    event sliding_velocity   (float v) { targetVel        = float64 (v); }
+    event normal_force       (float v) { targetForce      = float64 (v); }
+    event stretch_strain     (float v) { targetStrain     = float64 (v); }
+
+    event vol_attack         (float v) { volA = float64 (v); }
+    event vol_decay          (float v) { volD = float64 (v); }
+    event vol_sustain        (float v) { volS = float64 (v); }
+    event vol_release        (float v) { volR = float64 (v); }
+
+    event mod_attack         (float v) { modA = float64 (v); }
+    event mod_decay          (float v) { modD = float64 (v); }
+    event mod_sustain        (float v) { modS = float64 (v); }
+    event mod_release        (float v) { modR = float64 (v); }
+    event mod_dest           (float v) { modDest  = int (rint (v)); }
+    event mod_depth          (float v) { modDepth = float64 (v); }
+
+    void updateCurrentNote (int noteNum)
+    {
+        currentNote = noteNum;
+        noteBaseFreq = 440.0 * pow (2.0, (float64 (noteNum) - 69.0) / 12.0);
+    }
+
+    event midiIn (std::midi::Message m)
+    {
+        if (m.isNoteOn())
+        {
+            int n = m.getNoteNumber();
+            bool wasIdle = activeNotes == 0;
+            int writePos = 0;
+            for (int i = 0; i < activeNotes; i++)
+            {
+                if (noteStack.at (i) != n)
+                {
+                    noteStack.at (writePos) = noteStack.at (i);
+                    writePos++;
+                }
+            }
+            if (writePos < 16)
+            {
+                noteStack.at (writePos) = n;
+                activeNotes = writePos + 1;
+            }
+            updateCurrentNote (n);
+            noteVelocityGain = 0.45 + 0.55 * (float64 (m.getVelocity()) / 127.0);
+            if (wasIdle)
+                retriggerEnvs = true;
+        }
+        else if (m.isNoteOff())
+        {
+            int n = m.getNoteNumber();
+            int writePos = 0;
+            for (int i = 0; i < activeNotes; i++)
+            {
+                if (noteStack.at (i) != n)
+                {
+                    noteStack.at (writePos) = noteStack.at (i);
+                    writePos++;
+                }
+            }
+            activeNotes = writePos;
+            if (activeNotes > 0)
+                updateCurrentNote (noteStack.at (activeNotes - 1));
+        }
+        else if (m.isController())
+        {
+            int cc = m.getControllerNumber();
+            if (cc == 1)
+                midiMod = (float64 (m.getControllerValue()) / 127.0) * 3.5;
+            else if (cc == 123 || cc == 120)
+                activeNotes = 0;
+        }
+    }
+
+    float[16384] delayBuf;
+    int writeIdx = 0;
+
+    float readCubic (float64 delaySamples)
+    {
+        float64 readPos = float64 (writeIdx) - delaySamples;
+        int idx1 = int (floor (readPos));
+        float frac = float (readPos - float64 (idx1));
+
+        int i0 = (idx1 - 1) & 16383;
+        int i1 = idx1 & 16383;
+        int i2 = (idx1 + 1) & 16383;
+        int i3 = (idx1 + 2) & 16383;
+
+        float y0 = delayBuf[i0];
+        float y1 = delayBuf[i1];
+        float y2 = delayBuf[i2];
+        float y3 = delayBuf[i3];
+
+        float c0 = y1;
+        float c1 = 0.5f * (y2 - y0);
+        float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * frac + c2) * frac + c1) * frac + c0;
+    }
+
+    void main()
+    {
+        float64 fs = processor.frequency;
+        float64 dt = 1.0 / fs;
+
+        float64 sThick  = targetThick;
+        float64 sD1     = targetD1;
+        float64 sD2     = targetD2;
+        float64 sVel    = targetVel;
+        float64 sForce  = targetForce;
+        float64 sStrain = targetStrain;
+        float64 sNoteFreq = noteBaseFreq;
+        float64 paramAlpha = 1.0 - exp (-1.0 / (0.0018 * fs));
+
+        int volStage = 0;
+        float64 volEnv = 0.0;
+        int modStage = 0;
+        float64 modEnv = 0.0;
+
+        float64 tactileGateEnv = 0.0;
+        float64 tactileAttackAlpha  = 1.0 - exp (-1.0 / (0.004 * fs));
+        float64 tactileReleaseAlpha = 1.0 - exp (-1.0 / (0.014 * fs));
+
+        bool wasTouchActive = false;
+        bool wasMoving = false;
+        int strokeIndex = 0;
+        float64 currentMoveTime = 0.0;
+        float64 measuredFirstMoveT = 0.35;
+        bool hasFirstMoveT = false;
+        float64 pullAttackEnv = 1.0;
+
+        float64 phase = 0.0;
+        float64 b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0, b6 = 0.0;
+        float64 etaLp = 0.0;
+        float64 etaLpAlpha = 1.0 - exp (-2.0 * pi * 110.0 / fs);
+        int rngSeed = 7483921;
+
+        float64[4] apState;
+
+        float64 prevYDisp = 0.0;
+        float64 eEnv = 0.0;
+        float64 ySlew = 0.0;
+
+        float64 w0 = 2.0 * pi * 140.0 / fs;
+        float64 cosW0 = cos (w0);
+        float64 alphaHpf = sin (w0) / (2.0 * 0.70710678);
+        float64 a0Hpf = 1.0 + alphaHpf;
+        float64 b0Hpf = ((1.0 + cosW0) * 0.5) / a0Hpf;
+        float64 b1Hpf = (-(1.0 + cosW0)) / a0Hpf;
+        float64 b2Hpf = ((1.0 + cosW0) * 0.5) / a0Hpf;
+        float64 a1Hpf = (-2.0 * cosW0) / a0Hpf;
+        float64 a2Hpf = (1.0 - alphaHpf) / a0Hpf;
+        float64 hpfZ1 = 0.0;
+        float64 hpfZ2 = 0.0;
+
+        float[256] bufStage1;
+        float[256] bufStage2;
+        float[256] bufStage3;
+        float[256] bufStage4;
+        float[9]   telPacket;
+        int scopeIdx = 0;
+        int sampleCounter = 0;
+
+        loop
+        {
+            bool noteHeld = activeNotes > 0;
+
+            if (retriggerEnvs)
+            {
+                retriggerEnvs = false;
+                volStage = 1;
+                modStage = 1;
+            }
+            if (!noteHeld)
+            {
+                if (volStage != 0 && volStage != 4) volStage = 4;
+                if (modStage != 0 && modStage != 4) modStage = 4;
+            }
+
+            if (volStage == 1)
+            {
+                float64 inc = dt / max (0.001, volA);
+                volEnv += inc;
+                if (volEnv >= 1.0) { volEnv = 1.0; volStage = 2; }
+            }
+            else if (volStage == 2)
+            {
+                float64 dec = (1.0 - volS) * (dt / max (0.002, volD));
+                volEnv -= dec;
+                if (volEnv <= volS) { volEnv = volS; volStage = 3; }
+            }
+            else if (volStage == 3)
+            {
+                volEnv = volS;
+            }
+            else if (volStage == 4)
+            {
+                float64 rel = max (volEnv, 0.05) * (dt / max (0.002, volR));
+                volEnv -= rel;
+                if (volEnv <= 0.0001) { volEnv = 0.0; volStage = 0; }
+            }
+
+            if (modStage == 1)
+            {
+                float64 inc = dt / max (0.001, modA);
+                modEnv += inc;
+                if (modEnv >= 1.0) { modEnv = 1.0; modStage = 2; }
+            }
+            else if (modStage == 2)
+            {
+                float64 dec = (1.0 - modS) * (dt / max (0.002, modD));
+                modEnv -= dec;
+                if (modEnv <= modS) { modEnv = modS; modStage = 3; }
+            }
+            else if (modStage == 3)
+            {
+                modEnv = modS;
+            }
+            else if (modStage == 4)
+            {
+                float64 rel = max (modEnv, 0.05) * (dt / max (0.002, modR));
+                modEnv -= rel;
+                if (modEnv <= 0.0001) { modEnv = 0.0; modStage = 0; }
+            }
+
+            float64 modSignal = modEnv * modDepth;
+            float64 mVel    = targetVel    + (modDest == 1 ? modSignal * 1.15 : 0.0);
+            float64 mForce  = targetForce  + (modDest == 2 ? modSignal * 7.5  : 0.0);
+            float64 mStrain = targetStrain + midiMod + (modDest == 3 ? modSignal * 3.5 : 0.0);
+            float64 mThick  = targetThick  + (modDest == 4 ? modSignal * 2.2  : 0.0);
+            float64 mD1     = targetD1     + (modDest == 5 ? modSignal * 0.45 : 0.0);
+            float64 mD2     = targetD2     + (modDest == 6 ? modSignal * 0.45 : 0.0);
+
+            sThick    += paramAlpha * (clamp (mThick,  0.08, 3.0)  - sThick);
+            sD1       += paramAlpha * (clamp (mD1,     0.02, 0.60) - sD1);
+            sD2       += paramAlpha * (clamp (mD2,     0.02, 0.60) - sD2);
+            sVel      += paramAlpha * (clamp (mVel,    0.0,  1.5)  - sVel);
+            sForce    += paramAlpha * (clamp (mForce,  0.2,  10.0) - sForce);
+            sStrain   += paramAlpha * (clamp (mStrain, 0.0,  4.0)  - sStrain);
+            sNoteFreq += paramAlpha * (noteBaseFreq - sNoteFreq);
+
+            float64 h0  = sThick;
+            float64 d1  = sD1;
+            float64 d2  = sD2;
+            float64 v   = sVel;
+            float64 Fn  = sForce;
+            float64 eps = sStrain;
+
+            float64 lambda = 1.0 + eps;
+            float64 hEff = h0 / lambda;
+
+            bool isMoving = v > 0.003;
+
+            if (!touchActive && wasTouchActive)
+            {
+                strokeIndex = 0;
+                currentMoveTime = 0.0;
+                hasFirstMoveT = false;
+                pullAttackEnv = 1.0;
+            }
+            wasTouchActive = touchActive;
+
+            if (playMode == 1)
+            {
+                if (isMoving)
+                {
+                    if (!wasMoving)
+                    {
+                        currentMoveTime = 0.0;
+                        if (pullAttackOn)
+                            pullAttackEnv = 0.0;
+                        else
+                            pullAttackEnv = 1.0;
+                    }
+
+                    currentMoveTime += dt;
+
+                    if (pullAttackOn)
+                    {
+                        float64 refT1 = hasFirstMoveT ? measuredFirstMoveT : 0.38;
+                        float64 targetAttackDur = max (0.008, refT1 * pullAttackRatio);
+
+                        if (tactileStillMode == 1 && strokeIndex > 0 && shortReattackOn)
+                            targetAttackDur = max (0.004, targetAttackDur * shortReattackRel);
+
+                        pullAttackEnv = min (1.0, pullAttackEnv + dt / targetAttackDur);
+                    }
+                    else
+                    {
+                        pullAttackEnv = 1.0;
+                    }
+                }
+                else
+                {
+                    if (wasMoving)
+                    {
+                        if (strokeIndex == 0 && currentMoveTime > 0.015)
+                        {
+                            measuredFirstMoveT = clamp (currentMoveTime, 0.03, 4.0);
+                            hasFirstMoveT = true;
+                        }
+                        strokeIndex++;
+                        currentMoveTime = 0.0;
+                    }
+                }
+            }
+            else
+            {
+                pullAttackEnv = 1.0;
+            }
+            wasMoving = isMoving;
+
+            float64 effectiveVel = v;
+            float64 targetTactileGate = 1.0;
+
+            if (playMode == 0)
+            {
+                effectiveVel = isMoving ? v : 0.34;
+                targetTactileGate = 1.0;
+            }
+            else
+            {
+                if (tactileStillMode == 0)
+                {
+                    bool engaged = touchActive || isMoving;
+                    effectiveVel = isMoving ? v : (touchActive ? 0.22 : 0.0);
+                    targetTactileGate = engaged ? 1.0 : 0.0;
+                }
+                else
+                {
+                    effectiveVel = isMoving ? v : 0.0;
+                    targetTactileGate = isMoving ? min (1.0, (v - 0.003) / 0.018) : 0.0;
+                }
+            }
+
+            float64 tAlpha = targetTactileGate > tactileGateEnv ? tactileAttackAlpha : tactileReleaseAlpha;
+            tactileGateEnv += tAlpha * (targetTactileGate - tactileGateEnv);
+
+            float64 totalEnvGain = volEnv * tactileGateEnv * pullAttackEnv;
+
+            rngSeed = rngSeed * 1664525 + 1013904223;
+            float64 white = float64 (rngSeed) / 2147483648.0;
+
+            b0 = 0.99886 * b0 + white * 0.0555179;
+            b1 = 0.99332 * b1 + white * 0.0750759;
+            b2 = 0.96900 * b2 + white * 0.1538520;
+            b3 = 0.86650 * b3 + white * 0.3104856;
+            b4 = 0.55000 * b4 + white * 0.5329522;
+            b5 = -0.7616 * b5 - white * 0.0168980;
+            float64 pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.11;
+            b6 = white * 0.115926;
+
+            etaLp += etaLpAlpha * (pink - etaLp);
+            float64 eta = clamp (etaLp * 1.6, -1.0, 1.0);
+
+            float64 velPitchRatio   = max (0.08, effectiveVel) / 0.34;
+            float64 forcePitchRatio = 2.8 / max (0.35, Fn);
+            float64 stiffScale      = 1.0 + 0.18 * eps * eps;
+            float64 rawF0 = sNoteFreq * velPitchRatio * forcePitchRatio * stiffScale * (1.0 + 0.055 * eta);
+            float64 f0 = clamp (rawF0, 18.0, 0.42 * fs);
+
+            phase += f0 * dt;
+            if (phase >= 1.0)
+                phase -= floor (phase);
+
+            float64 vNorm = clamp (effectiveVel / 1.25, 0.0, 1.0);
+            float64 sBreak = clamp (0.988 - 0.280 * vNorm, 0.705, 0.989);
+
+            float64 wRaw = 0.0;
+            if (phase < sBreak)
+            {
+                float64 pExp = 1.55 + 0.75 * (eps / 4.0) + 0.25 * (Fn / 10.0);
+                float64 uStick = phase / sBreak;
+                wRaw = 2.0 * pow (uStick, pExp) - 1.0;
+            }
+            else
+            {
+                float64 uSlip = (phase - sBreak) / (1.0 - sBreak);
+                wRaw = cos (pi * uSlip);
+            }
+
+            float64 forceScale = 0.35 + 0.65 * tanh (Fn / 3.2);
+            float64 w = wRaw * totalEnvGain * noteVelocityGain * forceScale;
+
+            float64 thickDisp = tanh (hEff / 0.65);
+            float64 strainDisp = min (1.0, eps / 4.5);
+            float64 aDisp = clamp (-0.14 - 0.58 * thickDisp + 0.25 * strainDisp, -0.78, 0.78);
+
+            float64 xAp = w;
+            for (wrap<4> k)
+            {
+                float64 yAp = aDisp * xAp + apState[k];
+                apState[k] = xAp - aDisp * yAp;
+                xAp = yAp;
+            }
+            float64 yDisp = xAp;
+
+            float64 dy = yDisp - prevYDisp;
+            prevYDisp = yDisp;
+
+            float64 betaH = 2.6 * hEff;
+            float64 betaDir = dy >= 0.0 ? (0.28 * betaH) : (1.15 * betaH);
+            float64 hystLag = tanh (betaDir * dy) * min (abs (dy), 0.85);
+            float64 yVisc = yDisp - hystLag;
+
+            eEnv = 0.9995 * eEnv + 0.0005 * (yVisc * yVisc);
+            float64 mullinsSoftening = 1.0 + 0.45 * sqrt (eEnv);
+            float64 dyMax = (0.145 / max (0.045, hEff)) * mullinsSoftening;
+            float64 clampedStep = clamp (yVisc - ySlew, -dyMax, dyMax);
+            ySlew += clampedStep;
+
+            float64 epsMax = 4.5;
+            float64 rSq = min (0.92, (eps / epsMax) * (eps / epsMax));
+            float64 c0 = 34.0;
+            float64 mooney = 1.0 + 0.32 * (lambda * lambda - 1.0 / lambda);
+            float64 cWave = c0 * sqrt (mooney / (1.0 - rSq));
+
+            float64 tau1 = (2.0 * d1) / cWave;
+            float64 tau2 = (2.0 * d2) / cWave;
+            float64 del1Samples = clamp (tau1 * fs, 1.0, 16380.0);
+            float64 del2Samples = clamp (tau2 * fs, 1.0, 16380.0);
+
+            delayBuf[writeIdx] = float (ySlew);
+            float64 ref1 = float64 (readCubic (del1Samples));
+            float64 ref2 = float64 (readCubic (del2Samples));
+            writeIdx = (writeIdx + 1) & 16383;
+
+            float64 rCoeff1 = 0.52 * exp (-0.45 * d1);
+            float64 rCoeff2 = 0.48 * exp (-0.45 * d2);
+            float64 yFold = ySlew - rCoeff1 * ref1 - rCoeff2 * ref2;
+
+            float64 yHpf = b0Hpf * yFold + hpfZ1;
+            hpfZ1 = b1Hpf * yFold - a1Hpf * yHpf + hpfZ2;
+            hpfZ2 = b2Hpf * yFold - a2Hpf * yHpf;
+
+            float yOut = float (tanh (yHpf * 0.85));
+            out <- float<2> (yOut, yOut);
+
+            if ((sampleCounter & 1) == 0)
+            {
+                bufStage1[scopeIdx] = float (w);
+                bufStage2[scopeIdx] = float (yDisp);
+                bufStage3[scopeIdx] = float (yVisc);
+                bufStage4[scopeIdx] = yOut;
+                scopeIdx++;
+
+                if (scopeIdx == 256)
+                {
+                    scopeIdx = 0;
+                    telPacket[0] = float (totalEnvGain > 0.005 ? f0 : 0.0);
+                    telPacket[1] = float (sBreak);
+                    telPacket[2] = float (cWave);
+                    telPacket[3] = float (tau1 * 1000.0);
+                    telPacket[4] = float (tau2 * 1000.0);
+                    telPacket[5] = float (currentNote);
+                    telPacket[6] = noteHeld ? 1.0f : 0.0f;
+                    telPacket[7] = float (measuredFirstMoveT * 1000.0);
+                    telPacket[8] = float (pullAttackEnv);
+
+                    scopeStage1 <- bufStage1;
+                    scopeStage2 <- bufStage2;
+                    scopeStage3 <- bufStage3;
+                    scopeStage4 <- bufStage4;
+                    telemetry   <- telPacket;
+                }
+            }
+
+            sampleCounter++;
+            advance();
+        }
+    }
+}

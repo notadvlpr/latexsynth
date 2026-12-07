@@ -1,0 +1,15 @@
+{
+  "CmajorVersion": 1,
+  "ID": "com.custom.latexsynth",
+  "version": "1.2.0",
+  "name": "LatexSynth",
+  "description": "Time-Domain Latex Friction & Stick-Slip Physical Synthesizer",
+  "manufacturer": "Custom",
+  "isInstrument": true,
+  "source": "LatexSynth.cmajor",
+  "view": {
+    "src": "index.js",
+    "width": 1060,
+    "height": 760
+  }
+}
