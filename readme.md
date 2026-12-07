@@ -17,7 +17,7 @@ This patch started from wanting a way to synthesize realistic latex squeaks, str
 
 ## Known Limitations & Notes
 
-* **Physical modeling ceiling:** The DSP is an audio-rate approximation rather than a full finite-element elastomer simulation, so realistic latex behavior still has lots of room for deeper physics modeling.
+* The plugin for now is only a rough approximation rather than a proper elastomer simulation, so realistic latex behavior still has lots of room for deeper physics modeling.
 * **Cmajor wrapper format:** Shipped as a raw Cmajor patch rather than a compiled native plugin binary, so standard VST3/CLAP host integration features depend on the Cmajor wrapper.
 * **UI quirks:** The UI has some rough edges (including window/drag behavior shared across my Cmajor patches) that are left as-is for this quick release.
 * The code is full of typical for AI weird terms, technobabble or general verbosity.
